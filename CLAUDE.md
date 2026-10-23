@@ -2,6 +2,8 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+**Process:** the shared constitution (`~/Coding/CLAUDE.md`) applies. This is a solo-dev fork with no subagent roster, so run in **Co-op mode**: implement directly, verify with `tools/op.sh lint` / targeted `pytest`, no agent waves. Push to `ndm-dev` only when Nick asks — a push is a deploy to the car (see below).
+
 ## What this repo is
 
 A **personal fork of sunnypilot** (which is itself a fork of comma.ai's openpilot), developed to run on a **comma 3X** (device codename TIZI). The owner deploys by pushing to GitHub and pulling on-device over the air — **no SSH**. The most important workflows here are *manipulating the code* and *deploying it to the device*, documented below.
