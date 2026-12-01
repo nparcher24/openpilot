@@ -16,8 +16,10 @@ from openpilot.common.realtime import DT_MDL
 # ACCEL_MAX 2.0 / ACCEL_MIN -3.5 m/s^2, matching RIVIAN_LONG_LIMITS in the panda
 # (opendbc/safety/modes/rivian.h).
 #
-#   accel_scale    Cruise accel ramp rate (jerk), up and down. Does not change
-#                  the accel ceiling: upstream caps cruise accel at ACCEL_MAX.
+#   accel_scale    Cruise accel ramp rate (jerk), up and down, and the cruise accel
+#                  ceiling interp(v, [0,10,25,40], [1.6,1.2,0.8,0.6]) * accel_scale,
+#                  never above ACCEL_MAX. The ceiling applies with model full control
+#                  off (with it on, upstream caps cruise accel at ACCEL_MAX).
 #   decel_scale    Cruise decel floor, max(-0.5 * decel_scale, ACCEL_MIN) in
 #                  longitudinal_planner (-0.5 stock, -1.0 at the 2.0 clamp). Only
 #                  applies to closing on the set speed, not to lead braking.
@@ -46,6 +48,13 @@ from openpilot.common.realtime import DT_MDL
 #                  inside any reaction margin. Default stays 100% and the UI warns in
 #                  three tiers below it.
 #
+#   model_full_control
+#                  On: upstream's planner, the driving model's accel always joins the
+#                  min() and fully controls speed. Off (default): the model slows and
+#                  stops the car, cruise accelerates to set speed. See model_long_authority.
+#                  Non-Rivian cars keep upstream's behavior (on).
+#   model_horizon  Seconds ahead the model's predicted speed is checked for slow intent.
+#
 # comfort_brake and stop_distance are acados runtime parameters (p[6], p[7]) rather
 # than compiled-in constants -- see the ndm edits in long_mpc.py.
 DEFAULTS = {
@@ -55,6 +64,7 @@ DEFAULTS = {
   "RivianStopDistance": (6, 3, 10),        # meters
   "RivianFollowDistance": (100, 10, 100),  # percent of the selected personality's T_FOLLOW
   "RivianLeadDanger": (75, 10, 100),       # LEAD_DANGER_FACTOR x100
+  "RivianModelHorizon": (4, 2, 8),         # seconds, model slow-intent look-ahead
 }
 
 STOCK_COMFORT_BRAKE = 2.5
@@ -76,6 +86,8 @@ class RivianLongTuning:
     self.stop_distance = STOCK_STOP_DISTANCE
     self.follow_scale = 1.0
     self.lead_danger_factor = STOCK_LEAD_DANGER
+    self.model_full_control = not self._enabled  # non-Rivian keeps upstream's planner
+    self.model_horizon = float(DEFAULTS["RivianModelHorizon"][0])
     self._read_params()
 
   def _get(self, key: str) -> int:
@@ -101,6 +113,11 @@ class RivianLongTuning:
     self.stop_distance = float(self._get("RivianStopDistance"))
     self.follow_scale = self._get("RivianFollowDistance") / 100.0
     self.lead_danger_factor = self._get("RivianLeadDanger") / 100.0
+    self.model_horizon = float(self._get("RivianModelHorizon"))
+    try:
+      self.model_full_control = bool(self._params.get_bool("RivianModelFullControl"))
+    except Exception:
+      self.model_full_control = False
 
   def update(self) -> None:
     if self._frame % int(1. / DT_MDL) == 0:

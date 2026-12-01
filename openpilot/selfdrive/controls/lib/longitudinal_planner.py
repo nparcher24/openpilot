@@ -16,16 +16,25 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import ModelLongAuthority, model_speed_at  # ndm
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]  # ndm: chill-era cruise accel ceiling, restored for model full control off
+A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, accel_scale=1.0, decel_scale=1.0):
-  # ndm: decel_scale widens the cruise decel floor (A_CRUISE_MIN), accel_scale scales the cruise jerk ramp
-  target_accel = np.clip(v_cruise - v_ego, max(A_CRUISE_MIN * decel_scale, ACCEL_MIN), ACCEL_MAX)
+def get_max_accel(v_ego, accel_scale=1.0):
+  # ndm: cruise accel ceiling scaled by the Rivian accel knob, never above ACCEL_MAX
+  return float(min(np.interp(v_ego, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS) * accel_scale, ACCEL_MAX))
+
+
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, accel_scale=1.0, decel_scale=1.0, max_accel=ACCEL_MAX):
+  # ndm: decel_scale widens the cruise decel floor (A_CRUISE_MIN), accel_scale scales the cruise jerk ramp,
+  # max_accel is the cruise accel ceiling (ACCEL_MAX unless the model's authority is limited)
+  target_accel = np.clip(v_cruise - v_ego, max(A_CRUISE_MIN * decel_scale, ACCEL_MIN), min(max_accel, ACCEL_MAX))
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS) * accel_scale  # ndm: accel_scale
   target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
@@ -40,6 +49,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.fcw = False
     self.dt = dt
     self.accel_boost = AccelBoost()
+    self.model_authority = ModelLongAuthority(dt)  # ndm
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -71,6 +81,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
       self.a_cruise = self.output_a_target
+      self.model_authority.reset()  # ndm
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -107,17 +118,29 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
+    # ndm: with model full control off the model does not cap accel, so cruise gets its ceiling back
+    full_control = self.rivian_long.model_full_control
+    max_accel = ACCEL_MAX if full_control else get_max_accel(v_ego, self.rivian_long.accel_scale)
     self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt,
-                                     self.rivian_long.accel_scale, self.rivian_long.decel_scale)  # ndm
+                                     self.rivian_long.accel_scale, self.rivian_long.decel_scale, max_accel)  # ndm
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
+    a_model_raw = output_a_target_e2e  # ndm: intent is judged on the model's own accel, before the boost
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
-    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+    if full_control:
+      output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+      self.model_authority.track(output_a_target)  # ndm: a switch to off mid-drive hands back jerk-limited
+    else:
+      # ndm: model brakes, cruise accelerates -- see model_long_authority
+      v_pred = model_speed_at(sm['modelV2'].velocity.x, self.rivian_long.model_horizon, v_ego)
+      self.model_authority.update(output_should_stop_e2e, a_model_raw, v_pred, v_ego, sm['radarState'].leadOne.present)
+      output_a_target, idx = self.model_authority.select(output_a_target_mpc, self.a_cruise, output_a_target_e2e, v_ego)
+      self.mpc.source = candidates[idx][1]
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 

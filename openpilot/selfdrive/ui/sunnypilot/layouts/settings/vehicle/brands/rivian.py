@@ -7,7 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.base import BrandSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.system.ui.sunnypilot.widgets.list_view import option_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import option_item_sp, toggle_item_sp
 
 _STOCK_DECEL = 0.5          # cruise decel floor at 100% (max(-0.5*decel_scale, ACCEL_MIN))
 _STOCK_COMFORT_BRAKE = 2.5  # COMFORT_BRAKE in long_mpc.py
@@ -75,8 +75,33 @@ class RivianSettings(BrandSettings):
     # ndm: longitudinal comfort tuning. Backed by RivianAccelProfile / RivianDecelProfile /
     # RivianFollowDistance / RivianComfortBrake / RivianStopDistance; read once a second
     # by plannerd (no restart needed).
+    # ndm: who controls speed. Backed by RivianModelFullControl / RivianModelHorizon; read once
+    # a second by plannerd (no restart needed). See model_long_authority.py.
+    self.model_full_control = toggle_item_sp(
+      title=lambda: tr("Driving Model Controls Speed"),
+      description=lambda: tr("Off (recommended): the driving model slows and stops the car — red lights, stop " +
+                             "signs, traffic ahead — and cruise accelerates you up to your set speed. With a car " +
+                             "ahead, the following gap is set by Follow Distance; the model steps in only to stop." +
+                             "<br><br>On: the driving model fully controls speed, the way Experimental Mode used to. " +
+                             "It accelerates gently, may hold below your set speed, and keeps its own following gap, " +
+                             "so Follow Distance and the acceleration limit have little effect."),
+      param="RivianModelFullControl",
+    )
+
+    self.model_horizon = option_item_sp(
+      title=lambda: tr("Model Look-Ahead"),
+      param="RivianModelHorizon",
+      min_value=2,
+      max_value=8,
+      value_change_step=1,
+      description=lambda: tr("With Driving Model Controls Speed off: how far ahead the model's predicted speed " +
+                             "is checked when deciding whether it should slow the car. Longer starts slowing " +
+                             "earlier for things further away, but slows more often for nothing. Default 4 s."),
+      label_callback=lambda v: f"{v} s",
+    )
+
     self.accel_profile = option_item_sp(
-      title=lambda: tr("Acceleration Ramp Rate"),
+      title=lambda: tr("Acceleration Aggressiveness"),
       param="RivianAccelProfile",
       min_value=100,
       max_value=200,
@@ -137,6 +162,8 @@ class RivianSettings(BrandSettings):
 
     self.items = [
       self.max_steering_angle,
+      self.model_full_control,
+      self.model_horizon,
       self.accel_profile,
       self.decel_profile,
       self.follow_distance,
@@ -165,8 +192,10 @@ class RivianSettings(BrandSettings):
     self.stop_distance.set_description(self._stop_distance_description())
 
   def _accel_description(self) -> str:
-    desc = tr("Cruise acceleration ramp rate. Controls how quickly cruise acceleration builds up, " +
-              "up and down (jerk). Max accel is unchanged. 100% is stock; higher values ramp faster.")
+    desc = tr("How hard cruise accelerates toward your set speed. Scales both how quickly acceleration " +
+              "builds up and the acceleration limit: at 100% the limit is 1.6 m/s² from a stop, easing to " +
+              "0.6 m/s² at highway speed; 200% doubles it, never above 2.0 m/s². The limit applies with " +
+              "Driving Model Controls Speed off.")
 
     return f"{desc}<br><br>{_personality_note(False)}"
 

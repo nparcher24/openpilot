@@ -213,12 +213,14 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // ndm: Rivian-only — longitudinal comfort tuning. All are percent of stock except
     // RivianStopDistance (meters). Hard ceilings (ACCEL_MAX 2.0 / ACCEL_MIN -3.5, matching
     // RIVIAN_LONG_LIMITS in the panda) are unchanged; these only scale the comfort limits.
-    {"RivianAccelProfile", {PERSISTENT | BACKUP, INT, "100"}},   // A_CRUISE_MAX / J_CRUISE / _A_TOTAL_MAX
+    {"RivianAccelProfile", {PERSISTENT | BACKUP, INT, "100"}},   // J_CRUISE ramp + cruise accel ceiling (ceiling only with model full control off)
     {"RivianDecelProfile", {PERSISTENT | BACKUP, INT, "100"}},   // A_CRUISE_MIN, cruise decel floor
     {"RivianComfortBrake", {PERSISTENT | BACKUP, INT, "100"}},   // COMFORT_BRAKE, lead braking authority
     {"RivianStopDistance", {PERSISTENT | BACKUP, INT, "6"}},     // STOP_DISTANCE, gap behind a stopped lead
     {"RivianFollowDistance", {PERSISTENT | BACKUP, INT, "100"}}, // T_FOLLOW scale, percent of the selected personality
     {"RivianLeadDanger", {PERSISTENT | BACKUP, INT, "75"}},      // LEAD_DANGER_FACTOR x100, danger-zone threshold
+    {"RivianModelFullControl", {PERSISTENT | BACKUP, BOOL, "0"}}, // on: model fully controls speed; off: model slows/stops, cruise accelerates
+    {"RivianModelHorizon", {PERSISTENT | BACKUP, INT, "4"}},     // seconds, model slow-intent look-ahead
 
     // Model Manager params
     {"ModelManager_ActiveBundle", {PERSISTENT, JSON}},
