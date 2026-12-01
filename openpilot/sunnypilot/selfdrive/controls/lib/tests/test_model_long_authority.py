@@ -44,6 +44,38 @@ class TestAuthority(OpenpilotTestCase):
       assert ModelLongAuthority().update(False, a_model, v_pred, 20.0, has_lead=False)
       assert not ModelLongAuthority().update(False, a_model, v_pred, 20.0, has_lead=True)
 
+  def test_lead_rules(self):
+    # stop at the end of the horizon counts with a lead even with shouldStop False and v_pred high
+    assert ModelLongAuthority().update(False, -2.0, 12.0, 20.0, has_lead=True, v_end=0.0, a_mpc=0.5)
+    # braking clearly harder than the MPC counts
+    assert ModelLongAuthority().update(False, -1.1, 18.0, 20.0, has_lead=True, v_end=12.0, a_mpc=-0.5)
+    # mildly more cautious than the MPC (within 0.5) does not
+    assert not ModelLongAuthority().update(False, -0.9, 18.0, 20.0, has_lead=True, v_end=12.0, a_mpc=-0.5)
+    assert not ModelLongAuthority().update(False, -0.4, 18.0, 20.0, has_lead=True, v_end=12.0, a_mpc=0.8)
+
+  def test_non_finite_model_does_not_pin_output(self):
+    for bad in (float('-inf'), float('nan')):
+      a = ModelLongAuthority()
+      a.update(True, bad, 0.0, 10.0, has_lead=False)
+      a.select(1.5, 1.0, bad, 10.0)
+      out = None
+      for _ in range(200):
+        a.update(False, 0.0, 10.0, 10.0, has_lead=False)
+        out, _ = a.select(1.5, 1.0, 0.0, 10.0)
+        assert np.isfinite(out)
+      assert abs(out - 1.0) < 1e-9, (bad, out)
+      assert np.isfinite(a.release_limit)
+
+  def test_source_is_model_while_release_binds(self):
+    a = ModelLongAuthority()
+    a.update(True, -1.0, 0.0, 10.0, has_lead=False)
+    a.select(1.5, 1.0, -1.0, 10.0)
+    for _ in range(int(round(HOLD_TIME / DT_MDL))):
+      a.update(False, -1.0, 10.0, 10.0, has_lead=False)
+    a.update(False, -1.0, 10.0, 10.0, has_lead=False)
+    out, idx = a.select(1.5, 1.0, -1.0, 10.0)
+    assert out < 1.0 and idx == 2
+
   def test_mild_coast_is_not_intent(self):
     assert not ModelLongAuthority().update(False, -0.2, 19.0, 20.0, has_lead=False)
 
@@ -218,18 +250,50 @@ class TestPlannerSelection(OpenpilotTestCase):
   def test_lead_mild_model_slow_mpc_governs(self):
     v = 20.0
     gap = get_T_FOLLOW(log.LongitudinalPersonality.standard) * v + STOP_DISTANCE
-    sm = make_sm(v, 30.0, a_model=-0.6, v_model_end=v - 4.0, lead_d=gap, v_lead=v)
+    sm = make_sm(v, 30.0, a_model=-0.4, v_model_end=v - 4.0, lead_d=gap, v_lead=v)
     p, outs = run_planner(sm, full_control=False)
     assert p.mpc.source == LongitudinalPlanSource.lead0
     assert outs[-1] > -0.3
     p_on, outs_on = run_planner(sm, full_control=True)
     assert p_on.mpc.source == LongitudinalPlanSource.e2e
-    assert abs(outs_on[-1] - (-0.6)) < 1e-3
+    assert abs(outs_on[-1] - (-0.4)) < 1e-3
 
-  def test_lead_model_stop_intent_governs(self):
-    v = 10.0
+  def test_lead_pulling_away_model_stops_for_light(self):
+    # Lead clears the light on yellow and pulls away; the model sees the red light and plans a
+    # stop over ~10 s. shouldStop stays False at speed (modeld only sets it near standstill).
+    for v in (20.0, 15.0, 10.0):
+      a_model = -v / 10.0
+      sm = make_sm(v, 30.0, a_model=a_model, v_model_end=0.0, should_stop=False, lead_d=60.0, v_lead=v + 3.0)
+      p, outs = run_planner(sm, full_control=False, frames=3)
+      # governs from the first frame (authority is taken immediately)
+      assert abs(outs[0] - a_model) < 1e-3, (v, outs)
+      assert p.mpc.source == LongitudinalPlanSource.e2e, v
+
+  def test_lead_model_curve_braking_governs(self):
+    # model brakes clearly harder than the MPC (curve) without predicting a stop
+    v = 20.0
     gap = get_T_FOLLOW(log.LongitudinalPersonality.standard) * v + STOP_DISTANCE
-    sm = make_sm(v, 30.0, a_model=-2.0, v_model_end=0.0, should_stop=True, lead_d=gap, v_lead=v)
-    p, outs = run_planner(sm, full_control=False, frames=20)
+    sm = make_sm(v, 30.0, a_model=-1.2, v_model_end=10.0, lead_d=gap, v_lead=v)
+    p, outs = run_planner(sm, full_control=False, frames=3)
     assert p.mpc.source == LongitudinalPlanSource.e2e
-    assert abs(outs[-1] - (-2.0)) < 1e-3
+    assert abs(outs[0] - (-1.2)) < 1e-3
+
+  def test_output_never_above_ceiling_on_engage(self):
+    # engage while accelerating hard: a_cruise is seeded from aEgo above the ceiling
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import get_max_accel
+    v = 25.0
+    sm = make_sm(v, 35.0, a_model=0.0, v_model_end=v)
+    sm['carState'].aEgo = 2.0
+    sm['controlsState'].longControlState = LongCtrlState.off
+    from opendbc.car.honda.values import CAR
+    from opendbc.car.honda.interface import CarInterface
+    from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+    CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+    p = LongitudinalPlanner(CP, CarInterface.get_non_essential_params_sp(CP, CAR.HONDA_CIVIC), init_v=v)
+    p.rivian_long.model_full_control = False
+    p.update(sm)  # disengaged frame: reset seeds a_cruise = aEgo
+    sm['controlsState'].longControlState = LongCtrlState.pid
+    ceiling = get_max_accel(v)
+    for _ in range(30):
+      p.update(sm)
+      assert p.output_a_target <= ceiling + 1e-6, (p.output_a_target, ceiling)

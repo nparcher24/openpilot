@@ -37,6 +37,7 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, accel_scale=1.0, decel_
   target_accel = np.clip(v_cruise - v_ego, max(A_CRUISE_MIN * decel_scale, ACCEL_MIN), min(max_accel, ACCEL_MAX))
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS) * accel_scale  # ndm: accel_scale
   target_accel = float(np.clip(target_accel, a_cruise_prev - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  target_accel = min(target_accel, max_accel)  # ndm: never above the ceiling, even when seeded above it (aEgo on engage)
 
   return target_accel
 
@@ -137,8 +138,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.model_authority.track(output_a_target)  # ndm: a switch to off mid-drive hands back jerk-limited
     else:
       # ndm: model brakes, cruise accelerates -- see model_long_authority
-      v_pred = model_speed_at(sm['modelV2'].velocity.x, self.rivian_long.model_horizon, v_ego)
-      self.model_authority.update(output_should_stop_e2e, a_model_raw, v_pred, v_ego, sm['radarState'].leadOne.present)
+      v_model = sm['modelV2'].velocity.x
+      v_pred = model_speed_at(v_model, self.rivian_long.model_horizon, v_ego)
+      v_end = model_speed_at(v_model, ModelConstants.T_IDXS[-1], v_ego)
+      self.model_authority.update(output_should_stop_e2e, a_model_raw, v_pred, v_ego, sm['radarState'].leadOne.present,
+                                  v_end=v_end, a_mpc=output_a_target_mpc)
       output_a_target, idx = self.model_authority.select(output_a_target_mpc, self.a_cruise, output_a_target_e2e, v_ego)
       self.mpc.source = candidates[idx][1]
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
