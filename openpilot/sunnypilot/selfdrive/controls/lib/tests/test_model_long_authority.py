@@ -257,6 +257,30 @@ class TestLaunchRelease(OpenpilotTestCase):
     assert out[-1][0] and out[-1][1] <= 0.0 + 1.0 and not a.launch  # authority held, as parent
 
 
+  def test_no_reentry_after_model_takes_braking_back(self):
+    # round-2 review: v_ego 1.5, model wobbling around the hard-brake line, lead departing.
+    # After the first exit the latch must not re-engage until standstill (no hold-skipping swings).
+    a = ModelLongAuthority()
+    run_frames(a, N_DEB + 2, v_ego=1.5, v_lead=2.0, v_end=3.0)
+    assert a.launch
+    toggles, prev = 0, a.launch
+    for i in range(60):
+      step(a, v_ego=1.5, v_lead=2.0, v_end=3.0, a_model=-0.6 if (i // 10) % 2 == 0 else -0.4)
+      toggles += a.launch != prev
+      prev = a.launch
+    assert toggles == 1 and not a.launch and a.launch_blocked
+    run_frames(a, N_DEB + 2, v_ego=0.0, v_lead=2.0, v_end=3.0)   # back at standstill: re-arms
+    assert a.launch and not a.launch_blocked
+
+  def test_single_model_go_frame_does_not_latch(self):
+    a = ModelLongAuthority()
+    run_frames(a, N_DEB + 5, should_stop=True, v_lead=2.0)      # lead long gone, model holding
+    step(a, v_lead=2.0)                                          # one frame of model go
+    assert not a.launch
+    step(a, should_stop=True, v_lead=2.0)
+    assert not a.launch
+
+
 class TestPlannerLaunch(OpenpilotTestCase):
   def test_launch_behind_departing_lead(self):
     # model's own plan moves (v_end 6, shouldStop false), horizon speed low: launches

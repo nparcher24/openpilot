@@ -35,6 +35,7 @@ LAUNCH_LEAD_V_EXIT = 0.3    # m/s, latch drops when the lead is slower than this
 LAUNCH_V_EGO = 3.0          # m/s, entry only below this ego speed
 LAUNCH_V_EGO_EXIT = 4.0     # m/s, latch drops above this ego speed
 LAUNCH_DEBOUNCE = 0.3       # s, departing lead must persist this long before launch release engages
+LAUNCH_UNBLOCK_V = 0.3      # m/s, a blocked launch (model took braking back) may re-arm only below this
 J_RELEASE_BP = [0., 10.0, 25., 40.]
 J_RELEASE_VALS = [1.6, 1.2, 0.8, 0.6]  # m/s^3, same as the stock cruise jerk ramp
 
@@ -72,12 +73,14 @@ class ModelLongAuthority:
     self.release_limit = ACCEL_MAX  # upper bound on output while handing back; ACCEL_MAX = not binding
     self.launch = False       # ndm: launch release latched
     self.depart_t = 0.0       # ndm: how long the departing-lead condition has held
+    self.launch_blocked = False  # ndm: set when the model re-asserts stop or hard-brakes; cleared at standstill
 
   def reset(self) -> None:
     self.active = False
     self.hold = 0.0
     self.launch = False
     self.depart_t = 0.0
+    self.launch_blocked = False
     self.release_limit = ACCEL_MAX
 
   def _set_release_from(self, a_out: float) -> None:
@@ -91,6 +94,7 @@ class ModelLongAuthority:
     self.hold = 0.0
     self.launch = False
     self.depart_t = 0.0
+    self.launch_blocked = False
     self._set_release_from(a_out)
 
   def update(self, should_stop: bool, a_model: float, v_pred: float, v_ego: float, has_lead: bool,
@@ -98,14 +102,20 @@ class ModelLongAuthority:
     slow, stop = model_intent(should_stop, a_model, v_pred, v_ego, v_end)
     hard_brake = a_model < min(a_mpc, 0.0) - A_LEAD_MARGIN
     model_go = (not should_stop) and v_end is not None and v_end >= V_STOP_INTENT
-    if launch_candidate(has_lead, v_lead, v_ego) and not hard_brake:
+    if v_ego < LAUNCH_UNBLOCK_V:
+      self.launch_blocked = False
+    # ndm: the model's go must hold for the debounce too, so one flickering frame can't latch
+    if launch_candidate(has_lead, v_lead, v_ego) and model_go and not hard_brake and not self.launch_blocked:
       self.depart_t += self.dt
     elif not self.launch or hard_brake:
       self.depart_t = 0.0
     if self.launch:
       # latched: leave on speed, lead lost or slow, the model re-asserting stop, or hard braking
-      if (v_ego > LAUNCH_V_EGO_EXIT or not has_lead or v_lead is None or v_lead <= LAUNCH_LEAD_V_EXIT
+      if (v_ego > LAUNCH_V_EGO_EXIT or not has_lead or v_lead is None or not v_lead > LAUNCH_LEAD_V_EXIT
               or not model_go or hard_brake):
+        # ndm: once the model has taken braking back, no re-entry until standstill (no hold-skipping swings)
+        if not model_go or hard_brake:
+          self.launch_blocked = True
         self.launch = False
         self.depart_t = 0.0
     elif self.depart_t >= LAUNCH_DEBOUNCE - 1e-9 and model_go and not hard_brake:
