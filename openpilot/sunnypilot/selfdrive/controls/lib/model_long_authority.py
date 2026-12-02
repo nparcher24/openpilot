@@ -25,12 +25,16 @@ V_SLOW_MARGIN = 1.5         # m/s, predicted speed at the horizon this far under
 V_STOP_INTENT = 1.5         # m/s, predicted speed at the horizon under this is stop intent
 A_LEAD_MARGIN = 0.5        # m/s^2, with a lead the model gets in when it brakes this much harder than the MPC
 HOLD_TIME = 1.0             # s, authority is kept this long after intent clears (no chatter)
-# ndm: launch release. Stopped (or crawling) behind a lead that is pulling away, the model's own plan is
-# timid, so its stop intent stays true and it capped the MPC/cruise launch for 1.5-3 s (1 s hold plus the
-# slow jerk ramp), opening a gap people cut into. In that case the model grants no authority from its
-# horizon stop intent, and the hold and jerk-limited release are bypassed. Hard braking still counts.
-LAUNCH_LEAD_V = 0.5         # m/s, lead faster than this counts as pulling away
-LAUNCH_V_EGO = 3.0          # m/s, launch release applies only below this ego speed
+# ndm: launch release (non-full-control only). Stopped or crawling behind a lead that is pulling away,
+# the model's horizon plan is timid, so its horizon stop intent plus the 1 s hold and slow jerk ramp
+# capped the MPC/cruise launch for 1.5-3 s. Launch release applies only when the model's OWN plan is
+# moving (shouldStop false and speed at the end of the model horizon >= V_STOP_INTENT): then the horizon
+# stop criterion is ignored and hold and release ramp are skipped. Entry is debounced, exit has hysteresis.
+LAUNCH_LEAD_V = 0.5         # m/s, lead faster than this counts as pulling away (entry)
+LAUNCH_LEAD_V_EXIT = 0.3    # m/s, latch drops when the lead is slower than this
+LAUNCH_V_EGO = 3.0          # m/s, entry only below this ego speed
+LAUNCH_V_EGO_EXIT = 4.0     # m/s, latch drops above this ego speed
+LAUNCH_DEBOUNCE = 0.3       # s, departing lead must persist this long before launch release engages
 J_RELEASE_BP = [0., 10.0, 25., 40.]
 J_RELEASE_VALS = [1.6, 1.2, 0.8, 0.6]  # m/s^3, same as the stock cruise jerk ramp
 
@@ -52,9 +56,8 @@ def model_intent(should_stop: bool, a_model: float, v_pred: float, v_ego: float,
   return slow, stop
 
 
-def launch_release(has_lead: bool, v_lead: float | None, v_ego: float) -> bool:
-  """True while launching behind a lead that is moving away (see LAUNCH_* above). No lead, a
-  stationary or slow lead, an unknown lead speed, or v_ego at or above LAUNCH_V_EGO: False."""
+def launch_candidate(has_lead: bool, v_lead: float | None, v_ego: float) -> bool:
+  """True while a lead is pulling away and the car is slow (entry condition, before debounce)."""
   return bool(has_lead) and v_lead is not None and v_lead > LAUNCH_LEAD_V and v_ego < LAUNCH_V_EGO
 
 
@@ -67,10 +70,14 @@ class ModelLongAuthority:
     self.active = False
     self.hold = 0.0
     self.release_limit = ACCEL_MAX  # upper bound on output while handing back; ACCEL_MAX = not binding
+    self.launch = False       # ndm: launch release latched
+    self.depart_t = 0.0       # ndm: how long the departing-lead condition has held
 
   def reset(self) -> None:
     self.active = False
     self.hold = 0.0
+    self.launch = False
+    self.depart_t = 0.0
     self.release_limit = ACCEL_MAX
 
   def _set_release_from(self, a_out: float) -> None:
@@ -82,20 +89,35 @@ class ModelLongAuthority:
     """Full control on: follow the output so a later switch to off releases from it."""
     self.active = False
     self.hold = 0.0
+    self.launch = False
+    self.depart_t = 0.0
     self._set_release_from(a_out)
 
   def update(self, should_stop: bool, a_model: float, v_pred: float, v_ego: float, has_lead: bool,
              v_end: float | None = None, a_mpc: float = 0.0, v_lead: float | None = None) -> bool:
     slow, stop = model_intent(should_stop, a_model, v_pred, v_ego, v_end)
-    if launch_release(has_lead, v_lead, v_ego):
-      # ndm: launching behind a departing lead: only a clearly harder model brake keeps authority;
-      # otherwise drop it at once (no hold, no jerk-limited hand-back) so the MPC/cruise launch is not capped
-      want = a_model < min(a_mpc, 0.0) - A_LEAD_MARGIN
-      if not want:
-        self.active = False
-        self.hold = 0.0
-        self.release_limit = ACCEL_MAX
-    elif has_lead:
+    hard_brake = a_model < min(a_mpc, 0.0) - A_LEAD_MARGIN
+    model_go = (not should_stop) and v_end is not None and v_end >= V_STOP_INTENT
+    if launch_candidate(has_lead, v_lead, v_ego) and not hard_brake:
+      self.depart_t += self.dt
+    elif not self.launch or hard_brake:
+      self.depart_t = 0.0
+    if self.launch:
+      # latched: leave on speed, lead lost or slow, the model re-asserting stop, or hard braking
+      if (v_ego > LAUNCH_V_EGO_EXIT or not has_lead or v_lead is None or v_lead <= LAUNCH_LEAD_V_EXIT
+              or not model_go or hard_brake):
+        self.launch = False
+        self.depart_t = 0.0
+    elif self.depart_t >= LAUNCH_DEBOUNCE - 1e-9 and model_go and not hard_brake:
+      self.launch = True
+      self.depart_t = 0.0
+    if self.launch:
+      # the model itself plans to go: its horizon stop criterion is ignored, authority drops with no hold or ramp
+      self.active = False
+      self.hold = 0.0
+      self.release_limit = ACCEL_MAX
+      return False
+    if has_lead:
       # the MPC owns the gap (Follow Distance knob); the model gets in to stop (light or sign the
       # lead has cleared), or when it brakes clearly harder than the MPC (curve). Mildly more
       # cautious than the MPC is not enough, so ordinary following stays on the MPC.
