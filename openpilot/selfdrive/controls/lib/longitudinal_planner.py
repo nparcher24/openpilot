@@ -16,7 +16,7 @@ from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
-from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import ModelLongAuthority, model_speed_at  # ndm
+from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import ModelLongAuthority, model_speed_at, launch_release  # ndm
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -142,9 +142,14 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       v_pred = model_speed_at(v_model, self.rivian_long.model_horizon, v_ego)
       v_end = model_speed_at(v_model, ModelConstants.T_IDXS[-1], v_ego)
       self.model_authority.update(output_should_stop_e2e, a_model_raw, v_pred, v_ego, sm['radarState'].leadOne.present,
-                                  v_end=v_end, a_mpc=output_a_target_mpc)
+                                  v_end=v_end, a_mpc=output_a_target_mpc, v_lead=sm['radarState'].leadOne.vLead)
       output_a_target, idx = self.model_authority.select(output_a_target_mpc, self.a_cruise, output_a_target_e2e, v_ego)
       self.mpc.source = candidates[idx][1]
+    # ndm: launching behind a departing lead, the model's e2e shouldStop must not hold LongControl in
+    # `stopping` (accel <= 0) while the MPC wants to go; the MPC and cruise stop flags still apply
+    radar_lead = sm['radarState'].leadOne
+    if launch_release(radar_lead.present, radar_lead.vLead, v_ego):
+      candidates[2] = (candidates[2][0], candidates[2][1], False)
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 

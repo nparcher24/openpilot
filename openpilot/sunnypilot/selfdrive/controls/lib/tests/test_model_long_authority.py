@@ -18,7 +18,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalPlanSource, get_T_FOLLOW, STOP_DISTANCE
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import (ModelLongAuthority, model_speed_at, HOLD_TIME,
-                                                                              J_RELEASE_BP, J_RELEASE_VALS)
+                                                                              J_RELEASE_BP, J_RELEASE_VALS, launch_release)
 from openpilot.sunnypilot.selfdrive.controls.lib.rivian_long_tuning import RivianLongTuning
 
 T = ModelConstants.T_IDXS
@@ -142,6 +142,68 @@ class TestAuthority(OpenpilotTestCase):
     assert model_speed_at([], 4.0, 12.0) == 12.0
     v = list(np.interp(T, [0., 10.], [20., 0.]))
     assert abs(model_speed_at(v, 4.0, 20.0) - 12.0) < 1e-6
+
+
+class TestLaunchRelease(OpenpilotTestCase):
+  def test_helper(self):
+    assert launch_release(True, 1.0, 0.0)
+    assert not launch_release(True, 0.0, 0.0)    # stationary lead
+    assert not launch_release(True, 0.5, 0.0)    # boundary: not above
+    assert not launch_release(False, 5.0, 0.0)   # no lead
+    assert not launch_release(True, 5.0, 3.0)    # at LAUNCH_V_EGO
+    assert not launch_release(True, None, 0.0)   # unknown lead speed
+
+  def test_launch_drops_authority_immediately(self):
+    a = ModelLongAuthority()
+    assert a.update(True, -1.0, 0.0, 0.0, has_lead=True, v_lead=0.0, a_mpc=-1.0)  # stationary lead: stop intent holds
+    assert not a.update(True, 0.0, 0.5, 0.0, has_lead=True, v_end=0.5, a_mpc=1.0, v_lead=1.0)
+    accel, idx = a.select(1.0, 1.5, 0.0, 0.0)
+    assert (accel, idx) == (1.0, 0)  # no hold, no jerk-limited release
+
+  def test_stationary_lead_unchanged(self):
+    assert ModelLongAuthority().update(True, 0.0, 0.5, 0.0, has_lead=True, v_end=0.5, a_mpc=1.0, v_lead=0.0)
+    assert ModelLongAuthority().update(True, 0.0, 0.5, 0.0, has_lead=True, v_end=0.5, a_mpc=1.0)  # v_lead unknown
+
+  def test_no_lead_unchanged(self):
+    assert ModelLongAuthority().update(True, 0.0, 0.5, 0.0, has_lead=False, v_end=0.5, a_mpc=1.0, v_lead=1.0)
+
+  def test_hard_brake_keeps_authority(self):
+    a = ModelLongAuthority()
+    assert a.update(False, -2.0, 5.0, 1.0, has_lead=True, a_mpc=0.2, v_lead=2.0)
+    assert a.select(0.2, 1.0, -2.0, 1.0) == (-2.0, 2)
+
+  def test_above_launch_speed_hold_and_ramp_apply(self):
+    a = ModelLongAuthority()
+    assert a.update(True, -1.0, 0.5, 5.0, has_lead=True, v_end=0.5, a_mpc=1.0, v_lead=5.0)
+    a.select(1.0, 1.5, -1.0, 5.0)
+    assert a.update(False, 0.0, 10.0, 5.0, has_lead=True, a_mpc=1.0, v_lead=5.0)  # hold still on
+    for _ in range(int(HOLD_TIME / DT_MDL) + 2):
+      a.update(False, 0.0, 10.0, 5.0, has_lead=True, a_mpc=1.0, v_lead=5.0)
+      a.select(1.0, 1.5, -1.0, 5.0)
+    accel, idx = a.select(1.0, 1.5, -1.0, 5.0)
+    assert idx == 2 and accel < 1.0  # jerk-limited release binds
+
+
+class TestPlannerLaunch(OpenpilotTestCase):
+  def test_launch_behind_departing_lead(self):
+    sm = make_sm(0.0, 20.0, a_model=-0.2, v_model_end=0.5, should_stop=True, lead_d=6.0, v_lead=1.0)
+    p, outs = run_planner(sm, full_control=False, frames=20)
+    assert not p.output_should_stop
+    assert not p.model_authority.active
+    assert p.mpc.source == LongitudinalPlanSource.lead0  # MPC/cruise min, not the model's -0.2
+    assert outs[-1] > 0.0
+
+  def test_stationary_lead_unchanged(self):
+    sm = make_sm(0.0, 20.0, a_model=-0.2, v_model_end=0.5, should_stop=True, lead_d=6.0, v_lead=0.0)
+    p, _ = run_planner(sm, full_control=False, frames=20)
+    assert p.output_should_stop
+    assert p.model_authority.active
+
+  def test_no_lead_red_light_unchanged(self):
+    sm = make_sm(1.0, 20.0, a_model=-0.5, v_model_end=0.0, should_stop=True)
+    p, _ = run_planner(sm, full_control=False, frames=20)
+    assert p.output_should_stop
+    assert p.mpc.source == LongitudinalPlanSource.e2e
 
 
 class FakeParams:
