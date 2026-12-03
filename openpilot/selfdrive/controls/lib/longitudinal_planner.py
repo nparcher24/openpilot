@@ -142,7 +142,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       v_pred = model_speed_at(v_model, self.rivian_long.model_horizon, v_ego)
       v_end = model_speed_at(v_model, ModelConstants.T_IDXS[-1], v_ego)
       self.model_authority.update(output_should_stop_e2e, a_model_raw, v_pred, v_ego, sm['radarState'].leadOne.present,
-                                  v_end=v_end, a_mpc=output_a_target_mpc, v_lead=sm['radarState'].leadOne.vLead)  # ndm: launch release
+                                  v_end=v_end, a_mpc=output_a_target_mpc)
       output_a_target, idx = self.model_authority.select(output_a_target_mpc, self.a_cruise, output_a_target_e2e, v_ego)
       self.mpc.source = candidates[idx][1]
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
