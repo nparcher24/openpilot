@@ -87,6 +87,7 @@ class RivianLongTuning:
     self.follow_scale = 1.0
     self.lead_danger_factor = STOCK_LEAD_DANGER
     self.model_full_control = not self._enabled  # non-Rivian keeps upstream's planner
+    self.gentle_cruise = self._enabled  # gentle no-lead cruise accel (see longitudinal_planner); non-Rivian keeps upstream's
     self.model_horizon = float(DEFAULTS["RivianModelHorizon"][0])
     self._read_params()
 

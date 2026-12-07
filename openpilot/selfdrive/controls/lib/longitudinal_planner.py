@@ -15,7 +15,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
-from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
+from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as SPPlanSource
 from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import ModelLongAuthority, model_speed_at  # ndm
 from openpilot.sunnypilot.selfdrive.controls.lib.fcw_gate import planner_fcw_warranted, DirectFcw  # ndm
 
@@ -25,6 +25,11 @@ A_CRUISE_MIN = -0.5
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 A_CRUISE_MAX_VALS = [1.6, 1.2, 0.8, 0.6]  # ndm: chill-era cruise accel ceiling, restored for model full control off
 A_CRUISE_MAX_BP = [0., 10.0, 25., 40.]
+# ndm: with no car ahead a set-speed change is a gentle proportional ramp, not the lead-following ceiling
+K_CRUISE_NOLEAD = 0.4       # 1/s, accel per m/s of speed error
+A_CRUISE_NOLEAD_MAX = 0.9   # m/s^2
+A_CRUISE_NOLEAD_MIN = -0.6  # m/s^2, scaled by the Deceleration Aggressiveness knob
+J_CRUISE_NOLEAD = 0.8       # m/s^3, both directions
 
 
 def get_max_accel(v_ego, accel_scale=1.0):
@@ -43,6 +48,16 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, accel_scale=1.0, decel_
   return target_accel
 
 
+def get_gentle_cruise_accel(v_cruise, v_ego, a_cruise_prev, dt, decel_scale=1.0, max_accel=ACCEL_MAX):
+  # ndm: no lead tracked. Proportional to the speed error and jerk-limited both ways, so a set-speed step
+  # (or a lead dropping out) never makes the car lurch. Lead braking, stops and curves are other candidates
+  # in the planner's min() and are not shaped here.
+  target_accel = np.clip(K_CRUISE_NOLEAD * (v_cruise - v_ego), max(A_CRUISE_NOLEAD_MIN * decel_scale, ACCEL_MIN),
+                         min(A_CRUISE_NOLEAD_MAX, max_accel, ACCEL_MAX))
+  j = J_CRUISE_NOLEAD * dt
+  return float(np.clip(target_accel, a_cruise_prev - j, a_cruise_prev + j))
+
+
 class LongitudinalPlanner(LongitudinalPlannerSP):
   def __init__(self, CP, CP_SP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
@@ -56,6 +71,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
+    self.had_lead = False
     self.output_a_target = init_a
     self.output_should_stop = False
 
@@ -128,8 +144,20 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     # ndm: with model full control off the model does not cap accel, so cruise gets its ceiling back
     full_control = self.rivian_long.model_full_control
     max_accel = ACCEL_MAX if full_control else get_max_accel(v_ego, self.rivian_long.accel_scale)
-    self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt,
-                                     self.rivian_long.accel_scale, self.rivian_long.decel_scale, max_accel)  # ndm
+    has_lead = sm['radarState'].leadOne.present
+    # ndm: the gentle profile is for the driver's own set-speed changes only. When SCC (vision / map curve) or
+    # speed limit assist supplied the lower target, or force-decel is asking for a stop, the old cruise behavior stays.
+    driver_set_speed = self.source == SPPlanSource.cruise and not sm['controlsState'].forceDecel
+    if self.rivian_long.gentle_cruise and not has_lead and driver_set_speed:
+      if self.had_lead:
+        # ndm: lead just dropped out: ramp from what is being commanded, not from the (higher) cruise state, so the
+        # MPC letting go of the lead does not step the output
+        self.a_cruise = min(self.a_cruise, a_prev)
+      self.a_cruise = get_gentle_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt, self.rivian_long.decel_scale, max_accel)  # ndm
+    else:
+      self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.dt,
+                                       self.rivian_long.accel_scale, self.rivian_long.decel_scale, max_accel)  # ndm
+    self.had_lead = has_lead
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     a_model_raw = output_a_target_e2e  # ndm: intent is judged on the model's own accel, before the boost
