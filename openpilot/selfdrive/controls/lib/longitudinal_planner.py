@@ -10,7 +10,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC, get_T_FOLLOW
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
@@ -18,6 +18,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP, LongitudinalPlanSource as SPPlanSource
 from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import ModelLongAuthority, model_speed_at  # ndm
 from openpilot.sunnypilot.selfdrive.controls.lib.fcw_gate import planner_fcw_warranted, DirectFcw  # ndm
+from openpilot.sunnypilot.selfdrive.controls.lib.simple_follow import SimpleFollow  # ndm
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -30,6 +31,12 @@ K_CRUISE_NOLEAD = 0.4       # 1/s, accel per m/s of speed error
 A_CRUISE_NOLEAD_MAX = 0.9   # m/s^2
 A_CRUISE_NOLEAD_MIN = -0.6  # m/s^2, scaled by the Deceleration Aggressiveness knob
 J_CRUISE_NOLEAD = 0.8       # m/s^3, both directions
+# ndm: simple lead following (see simple_follow.py)
+SIMPLE_LEAD_PROB = 0.5      # the model's lead probability must exceed this
+SIMPLE_LEAD_RANGE = 100.0   # m
+MPC_BACKSTOP = -0.5         # m/s^2, the MPC only joins the min() when it calls for braking harder than this ...
+MPC_RELEASE = -0.2          # m/s^2, ... and stays in until it eases above this (no frame-by-frame source flipping)
+J_HANDOVER = 2.0            # m/s^3, accel ramp when the simple law is dropped (toggle off, lead lost): braking is never delayed
 
 
 def get_max_accel(v_ego, accel_scale=1.0):
@@ -68,6 +75,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.model_authority = ModelLongAuthority(dt)  # ndm
+    self.simple_follow = SimpleFollow(dt)  # ndm
+    self.simple_was_active = False
+    self.simple_handover = False
+    self.mpc_backstop = False
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -78,6 +89,21 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.v_desired_trajectory = np.zeros(CONTROL_N)
     self.a_desired_trajectory = np.zeros(CONTROL_N)
     self.j_desired_trajectory = np.zeros(CONTROL_N)
+
+  @staticmethod
+  def _simple_lead(sm):
+    # ndm: (d, v_lead, a_lead) for simple_follow, or None when there is no lead worth following. Presence and range
+    # come from the fused radar lead and the model must agree (prob). Distance and speed are the fused lead's: the
+    # model's own x[0] / v[0] read ~1.4 m long and ~5% slow against radar on the Dec 6 drive (a 4 m gap bias at
+    # this law's gains). The model's a[0] is the earliest lead-accel signal, so that is the model's.
+    lead = sm['radarState'].leadOne
+    leads_v3 = sm['modelV2'].leadsV3
+    if not lead.present or lead.dRel > SIMPLE_LEAD_RANGE or len(leads_v3) == 0:
+      return None
+    model_lead = leads_v3[0]
+    if model_lead.prob <= SIMPLE_LEAD_PROB or len(model_lead.a) == 0:
+      return None
+    return float(lead.dRel), float(lead.vLead), float(model_lead.a[0])
 
   def update(self, sm):
     LongitudinalPlannerSP.update(self, sm)
@@ -167,9 +193,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
+    chosen_stop = None  # set only when simple following picks the plan
     if full_control:
       output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
       self.model_authority.track(output_a_target)  # ndm: a switch to off mid-drive hands back jerk-limited
+      self.simple_follow.reset(a_prev)  # ndm: no stale follow-law state if full control is switched back off
+      self.mpc_backstop = False
     else:
       # ndm: model brakes, cruise accelerates -- see model_long_authority
       v_model = sm['modelV2'].velocity.x
@@ -177,10 +206,44 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       v_end = model_speed_at(v_model, ModelConstants.T_IDXS[-1], v_ego)
       self.model_authority.update(output_should_stop_e2e, a_model_raw, v_pred, v_ego, sm['radarState'].leadOne.present,
                                   v_end=v_end, a_mpc=output_a_target_mpc)
-      output_a_target, idx = self.model_authority.select(output_a_target_mpc, self.a_cruise, output_a_target_e2e, v_ego)
-      self.mpc.source = candidates[idx][1]
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+      simple_lead = self._simple_lead(sm) if self.rivian_long.simple_follow else None
+      if simple_lead is None:
+        self.simple_follow.reset(a_prev)
+        self.mpc_backstop = False
+        if self.simple_was_active:
+          self.simple_handover = True  # toggle flipped or lead lost: ramp the accel back, do not step
+        self.simple_was_active = False
+        output_a_target, idx = self.model_authority.select(output_a_target_mpc, self.a_cruise, output_a_target_e2e, v_ego)
+        self.mpc.source = candidates[idx][1]
+      else:
+        # ndm: the lead plan is the simple law; the MPC only adds braking, never holds back accel. Model authority
+        # (stop intent, release hand-back) and cruise join the min() exactly as before.
+        t_follow = get_T_FOLLOW(sm['selfdriveState'].personality) * self.rivian_long.follow_scale
+        a_simple = self.simple_follow.update(*simple_lead, v_ego, t_follow, self.rivian_long.stop_distance)
+        self.simple_was_active, self.simple_handover = True, False
+        # hysteresis: the MPC takes over below MPC_BACKSTOP and lets go above MPC_RELEASE
+        mpc_braking = output_a_target_mpc < (MPC_RELEASE if self.mpc_backstop else MPC_BACKSTOP) and output_a_target_mpc < a_simple
+        self.mpc_backstop = mpc_braking
+        a_lead_plan = output_a_target_mpc if mpc_braking else a_simple
+        if mpc_braking:
+          # the MPC re-seeds from the output, so the law must too, or the two fight over the same few frames
+          self.simple_follow.a_out = float(np.clip(a_lead_plan, ACCEL_MIN, ACCEL_MAX))
+        output_a_target, idx = self.model_authority.select(a_lead_plan, self.a_cruise, output_a_target_e2e, v_ego)
+        if idx == 0:
+          self.mpc.source = self.mpc.source if mpc_braking else LongitudinalPlanSource.lead0  # simple law reuses lead0
+        else:
+          self.mpc.source = candidates[idx][1]
+        # should_stop only from the plan that is actually chosen, so the car launches when the law says go
+        chosen_stop = [should_stop(v_ego, a_lead_plan), cruise_should_stop,
+                       output_should_stop_e2e or should_stop(v_ego, output_a_target)][idx]
+    self.output_should_stop = any(should_stop for _, _, should_stop in candidates) if chosen_stop is None else chosen_stop
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
+    if self.simple_handover:
+      limit = a_prev + J_HANDOVER * self.dt
+      if self.output_a_target > limit:
+        self.output_a_target = limit
+      else:
+        self.simple_handover = False
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
 

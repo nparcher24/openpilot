@@ -20,6 +20,7 @@ class Maneuver:
     self.enabled = kwargs.get("enabled", True)
     self.personality = kwargs.get("personality", 0)
     self.force_decel = kwargs.get("force_decel", False)
+    self.rivian_follow = kwargs.get("rivian_follow", None)  # ndm
 
     self.duration = duration
     self.title = title
@@ -34,6 +35,7 @@ class Maneuver:
       only_radar=self.only_radar,
       personality=self.personality,
       force_decel=self.force_decel,
+      rivian_follow=self.rivian_follow,
     )
 
     valid = True

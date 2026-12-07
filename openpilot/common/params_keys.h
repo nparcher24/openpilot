@@ -221,6 +221,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RivianLeadDanger", {PERSISTENT | BACKUP, INT, "75"}},      // LEAD_DANGER_FACTOR x100, danger-zone threshold
     {"RivianModelFullControl", {PERSISTENT | BACKUP, BOOL, "0"}}, // on: model fully controls speed; off: model slows/stops, cruise accelerates
     {"RivianModelHorizon", {PERSISTENT | BACKUP, INT, "4"}},     // seconds, model slow-intent look-ahead
+    {"RivianSimpleFollow", {PERSISTENT | BACKUP, BOOL, "1"}},    // on: direct lead-following law, MPC only adds braking; off: MPC follows
 
     // Model Manager params
     {"ModelManager_ActiveBundle", {PERSISTENT, JSON}},

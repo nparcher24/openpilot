@@ -15,7 +15,7 @@ class Plant:
   messaging_initialized = False
 
   def __init__(self, lead_relevancy=False, speed=0.0, distance_lead=2.0,
-               enabled=True, only_lead2=False, only_radar=False, personality=0, force_decel=False):
+               enabled=True, only_lead2=False, only_radar=False, personality=0, force_decel=False, rivian_follow=None):
     self.rate = 1. / DT_MDL
 
     if not Plant.messaging_initialized:
@@ -53,6 +53,11 @@ class Plant:
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
     CP_SP = CarInterface.get_non_essential_params_sp(CP, CAR.HONDA_CIVIC)
     self.planner = LongitudinalPlanner(CP, CP_SP, init_v=self.speed)
+    # ndm: None = the stock Honda planner config; True/False = the Rivian config (model full control off) with simple following on/off
+    self.rivian_follow = rivian_follow
+    if rivian_follow is not None:
+      self.planner.rivian_long.model_full_control = False
+      self.planner.rivian_long.simple_follow = rivian_follow
 
   @property
   def current_time(self):
@@ -118,6 +123,11 @@ class Plant:
     acceleration = log.XYZTData.new_message()
     acceleration.x = [float(x) for x in np.zeros_like(ModelConstants.T_IDXS)]
     model.modelV2.acceleration = acceleration
+    if self.rivian_follow is not None:
+      # ndm: the model's lead, for simple following
+      leads = model.modelV2.init('leadsV3', 3)
+      leads[0].prob = float(prob_lead) if self.lead_relevancy else 0.0
+      leads[0].x, leads[0].v, leads[0].a = [float(d_rel)] * 6, [float(v_lead)] * 6, [float(a_lead)] * 6
 
     control.controlsState.longControlState = LongCtrlState.pid if self.enabled else LongCtrlState.off
     ss.selfdriveState.personality = self.personality

@@ -22,7 +22,8 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 
 T = ModelConstants.T_IDXS
 ACTUATOR_TAU = 0.25   # s, actuator + vehicle lag (measured on the Rivian)
-LEAD_EST_TAU = 0.3    # s, lag of the lead's acceleration estimate (radar aLeadK / model a[0])
+LEAD_EST_TAU = 0.3    # s, lag of the lead's acceleration estimate (radar aLeadK)
+MODEL_LEAD_TAU = 0.1  # s, lag of the model's a[0]: on the Dec 6 logs it leads radar aLeadK by ~0.2 s
 TUNING_DEFAULTS = {"RivianAccelProfile": 100, "RivianDecelProfile": 100, "RivianComfortBrake": 100, "RivianStopDistance": 6,
                    "RivianFollowDistance": 100, "RivianLeadDanger": 75, "RivianModelHorizon": 4, "RivianModelFullControl": False,
                    "RivianSimpleFollow": True}
@@ -65,10 +66,12 @@ class RivianSim:
     self.x_lead = (lead_gap if lead_gap is not None else 0.0)
     self.v_lead = lead_speed
     self.a_lead_est = 0.0
+    self.a_lead_model = 0.0
     self.present = lead_gap is not None
     self.log = []
 
   def _sm(self, a_lead_est, present, v_cruise):
+    a_lead_model = self.a_lead_model
     d = self.x_lead - self.x
     radar = messaging.new_message('radarState')
     lead = log.RadarState.LeadData.new_message()
@@ -83,13 +86,16 @@ class RivianSim:
     model.modelV2.action.desiredAcceleration = float(a_model)
     model.modelV2.action.shouldStop = False
     vel = log.XYZTData.new_message()
-    vel.x = [float(self.v)] * len(T)
+    # the model expects the lead to carry on at its current accel (or ego to hold speed) and a little faster, like
+    # plant.py; with a stopped lead and a stopped ego that is still stop intent, as it should be
+    v_lead_pred = np.maximum(self.v_lead + a_lead_model * np.array(T), 0.0) if present else np.zeros(len(T))
+    vel.x = [float(x) for x in np.maximum(self.v, v_lead_pred) + 0.5]
     model.modelV2.velocity = vel
     leads = model.modelV2.init('leadsV3', 3)
     leads[0].prob = 0.99 if (present and self.model_lead) else 0.0
     leads[0].x = [float(d)] * 6
     leads[0].v = [float(self.v_lead)] * 6
-    leads[0].a = [float(a_lead_est)] * 6
+    leads[0].a = [float(a_lead_model)] * 6
     leads[0].t = [0., 2., 4., 6., 8., 10.]
 
     control = messaging.new_message('controlsState')
@@ -112,6 +118,7 @@ class RivianSim:
     self.present = present
     # lead's accel estimate lags the truth, the way radar aLeadK and the model's a[0] do
     self.a_lead_est += (a_lead - self.a_lead_est) * self.dt / self.lead_est_tau if self.lead_est_tau > 0 else a_lead - self.a_lead_est
+    self.a_lead_model += (a_lead - self.a_lead_model) * self.dt / MODEL_LEAD_TAU
     v_cruise = self.cruise_fn(self.t)
     sm = self._sm(self.a_lead_est, present, v_cruise)
     p = self.planner

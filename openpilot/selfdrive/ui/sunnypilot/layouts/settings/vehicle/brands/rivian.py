@@ -100,6 +100,15 @@ class RivianSettings(BrandSettings):
       label_callback=lambda v: f"{v} s",
     )
 
+    # ndm: backed by RivianSimpleFollow; read once a second by plannerd. See simple_follow.py.
+    self.simple_follow = toggle_item_sp(
+      title=lambda: tr("Simple Following"),
+      description=lambda: tr("On (recommended): with a car ahead, the car follows it directly — it speeds up and brakes " +
+                             "as the car ahead does, with the long-range planner only adding hard braking. Off: the " +
+                             "long-range planner follows the car ahead, with a slower response."),
+      param="RivianSimpleFollow",
+    )
+
     self.accel_profile = option_item_sp(
       title=lambda: tr("Acceleration Aggressiveness"),
       param="RivianAccelProfile",
@@ -164,6 +173,7 @@ class RivianSettings(BrandSettings):
       self.max_steering_angle,
       self.model_full_control,
       self.model_horizon,
+      self.simple_follow,
       self.accel_profile,
       self.decel_profile,
       self.follow_distance,

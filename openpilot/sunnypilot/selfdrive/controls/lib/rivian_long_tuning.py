@@ -54,6 +54,8 @@ from openpilot.common.realtime import DT_MDL
 #                  stops the car, cruise accelerates to set speed. See model_long_authority.
 #                  Non-Rivian cars keep upstream's behavior (on).
 #   model_horizon  Seconds ahead the model's predicted speed is checked for slow intent.
+#   simple_follow  On (default): with a lead, accel comes from simple_follow.py and the MPC only adds
+#                  braking. Off: the MPC follows the lead as before. Needs model full control off.
 #
 # comfort_brake and stop_distance are acados runtime parameters (p[6], p[7]) rather
 # than compiled-in constants -- see the ndm edits in long_mpc.py.
@@ -89,6 +91,7 @@ class RivianLongTuning:
     self.model_full_control = not self._enabled  # non-Rivian keeps upstream's planner
     self.gentle_cruise = self._enabled  # gentle no-lead cruise accel (see longitudinal_planner); non-Rivian keeps upstream's
     self.model_horizon = float(DEFAULTS["RivianModelHorizon"][0])
+    self.simple_follow = False  # off for non-Rivian, and on any read failure (previous behavior)
     self._read_params()
 
   def _get(self, key: str) -> int:
@@ -119,6 +122,10 @@ class RivianLongTuning:
       self.model_full_control = bool(self._params.get_bool("RivianModelFullControl"))
     except Exception:
       self.model_full_control = False
+    try:
+      self.simple_follow = bool(self._params.get("RivianSimpleFollow", return_default=True))
+    except Exception:
+      self.simple_follow = False
 
   def update(self) -> None:
     if self._frame % int(1. / DT_MDL) == 0:
