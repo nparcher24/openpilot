@@ -100,12 +100,10 @@ class RivianSettings(BrandSettings):
       label_callback=lambda v: f"{v} s",
     )
 
-    # ndm: backed by RivianSimpleFollow; read once a second by plannerd. See simple_follow.py.
+    # ndm: backed by RivianSimpleFollow (kept name, no schema churn); read once a second by plannerd. See brisk_follow.py.
     self.simple_follow = toggle_item_sp(
-      title=lambda: tr("Simple Following"),
-      description=lambda: tr("On (recommended): with a car ahead, the car follows it directly — it speeds up and brakes " +
-                             "as the car ahead does, with the long-range planner only adding hard braking. Off: the " +
-                             "long-range planner follows the car ahead, with a slower response."),
+      title=lambda: tr("Brisk Following"),
+      description=lambda: tr("Accelerate with the car ahead when it speeds up. Distance and braking unchanged."),
       param="RivianSimpleFollow",
     )
 

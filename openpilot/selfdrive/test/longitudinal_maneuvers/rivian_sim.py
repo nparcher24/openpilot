@@ -44,7 +44,7 @@ class RivianSim:
   """lead(t) -> (accel, present) integrates the lead from (lead_gap, lead_speed); cruise(t) -> set speed in m/s."""
 
   def __init__(self, v0=0.0, lead_gap=None, lead_speed=0.0, lead_fn=None, cruise_fn=None, params=None, personality=1,
-               tau=ACTUATOR_TAU, lead_est_tau=LEAD_EST_TAU, model_lead=True, model_a_fn=None, a0=0.0, gentle_cruise=None):
+               tau=ACTUATOR_TAU, lead_est_tau=LEAD_EST_TAU, model_lead=True, model_a_fn=None, a0=0.0, gentle_cruise=None, noise=None):
     CP = CarInterface.get_non_essential_params(RIVIAN.RIVIAN_R1)
     CP.openpilotLongitudinalControl = True
     CP_SP = CarInterface.get_non_essential_params_sp(CP, RIVIAN.RIVIAN_R1)
@@ -69,14 +69,19 @@ class RivianSim:
     self.a_lead_model = 0.0
     self.present = lead_gap is not None
     self.log = []
+    # vision-like measurement noise on the lead (Dec 6 drive, high-frequency std): dRel 0.9 m, vLead 0.29 m/s, model a[0] 0.05 m/s^2
+    self.noise = np.random.default_rng(noise) if noise is not None else None
 
   def _sm(self, a_lead_est, present, v_cruise):
     a_lead_model = self.a_lead_model
-    d = self.x_lead - self.x
+    d, v_lead_meas = self.x_lead - self.x, self.v_lead
+    if self.noise is not None:
+      d, v_lead_meas = d + self.noise.normal(0., 0.9), v_lead_meas + self.noise.normal(0., 0.29)
+      a_lead_model = a_lead_model + self.noise.normal(0., 0.05)
     radar = messaging.new_message('radarState')
     lead = log.RadarState.LeadData.new_message()
-    lead.dRel, lead.vLead, lead.vLeadK, lead.aLeadK = float(d), float(self.v_lead), float(self.v_lead), float(a_lead_est)
-    lead.vRel = float(self.v_lead - self.v)
+    lead.dRel, lead.vLead, lead.vLeadK, lead.aLeadK = float(d), float(v_lead_meas), float(v_lead_meas), float(a_lead_est)
+    lead.vRel = float(v_lead_meas - self.v)
     lead.aLeadTau, lead.present, lead.modelProb, lead.radar = 1.5, bool(present), 1.0 if present else 0.0, True
     radar.radarState.leadOne = lead
     radar.radarState.leadTwo = log.RadarState.LeadData.new_message()
@@ -94,7 +99,7 @@ class RivianSim:
     leads = model.modelV2.init('leadsV3', 3)
     leads[0].prob = 0.99 if (present and self.model_lead) else 0.0
     leads[0].x = [float(d)] * 6
-    leads[0].v = [float(self.v_lead)] * 6
+    leads[0].v = [float(v_lead_meas)] * 6
     leads[0].a = [float(a_lead_model)] * 6
     leads[0].t = [0., 2., 4., 6., 8., 10.]
 

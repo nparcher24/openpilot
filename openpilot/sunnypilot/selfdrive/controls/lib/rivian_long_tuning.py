@@ -54,8 +54,8 @@ from openpilot.common.realtime import DT_MDL
 #                  stops the car, cruise accelerates to set speed. See model_long_authority.
 #                  Non-Rivian cars keep upstream's behavior (on).
 #   model_horizon  Seconds ahead the model's predicted speed is checked for slow intent.
-#   simple_follow  On (default): with a lead, accel comes from simple_follow.py and the MPC only adds
-#                  braking. Off: the MPC follows the lead as before. Needs model full control off.
+#   simple_follow  Brisk Following (param RivianSimpleFollow), on by default: the stock lead path plus an accel
+#                  assist when the lead pulls away (brisk_follow.py). Off: stock only. Needs model full control off.
 #
 # comfort_brake and stop_distance are acados runtime parameters (p[6], p[7]) rather
 # than compiled-in constants -- see the ndm edits in long_mpc.py.

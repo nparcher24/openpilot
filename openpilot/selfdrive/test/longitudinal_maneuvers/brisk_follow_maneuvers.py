@@ -4,13 +4,12 @@ Copyright (c) 2021-, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
-# ndm: closed-loop lead-following maneuvers for the simple-follow controller, run on the Rivian planner sim.
-# Every maneuver returns a dict of measured numbers; test_simple_follow_maneuvers.py asserts them with the toggle
+# ndm: closed-loop lead-following maneuvers for Brisk Following (RivianSimpleFollow), run on the Rivian planner sim.
+# Every maneuver returns a dict of measured numbers; test_brisk_follow_maneuvers.py asserts them with the toggle
 # on, and the on/off table is printed by running this module.
 import numpy as np
 
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import get_T_FOLLOW
-from openpilot.sunnypilot.selfdrive.controls.lib.simple_follow import T_MIN
 from openpilot.selfdrive.test.longitudinal_maneuvers.rivian_sim import RivianSim, lead_profile
 
 DT = 0.05
@@ -33,8 +32,8 @@ class Setup:
     return float(self.params.get("RivianStopDistance", 6))
 
   def desired(self, v):
-    # ndm: the simple law floors the time gap at T_MIN; the MPC (toggle off) uses the set T
-    return self.stop_dist() + max(self.t_follow(), T_MIN) * v
+    # ndm: the same T the MPC uses, with or without Brisk Following
+    return self.stop_dist() + self.t_follow() * v
 
   def sim(self, simple, **kw):
     return RivianSim(params={**self.params, "RivianSimpleFollow": simple}, personality=self.personality, **kw)
@@ -140,13 +139,87 @@ def lead_lost(setup, simple):
   return {"max_jerk": float(np.abs(np.diff(cmd) / DT).max()), "max_a": float(cmd.max()), "min_a": float(cmd.min()), "v_end": float(r['v'][-1])}
 
 
+def jerk_p95(cmd, mask):
+  j = np.abs(np.diff(cmd) / DT)
+  return float(np.percentile(j[mask[1:]], 95))
+
+
+def lead_accel_25(setup, simple):
+  """(a) Following at 25 m/s, the lead accelerates +1 m/s^2 for 5 s."""
+  v0, t_on = 25., 5.
+  sim = setup.sim(simple, v0=v0, lead_gap=setup.desired(v0), lead_speed=v0, cruise_fn=lambda t: 40.,
+                  lead_fn=lead_profile([(0., 0., True), (t_on, 1.0, True), (t_on + 5., 0., True)]))
+  r = sim.run(25.)
+  t = r['t']
+  k5, g0 = np.searchsorted(t, t_on + 5.), r['gap'][np.searchsorted(t, t_on)]
+  return {"t_a>0.7": first_after(t, r['a'] > 0.7, t_on), "gap_growth_5s": float(r['gap'][k5] - g0), "max_a": float(r['a'].max())}
+
+
+def steady_noisy(setup, simple, seed=1):
+  """(b) Steady following at 25 m/s (and 22), vision-like noise on the lead: commanded jerk p95."""
+  out = {}
+  for v in (22., 25.):
+    sim = setup.sim(simple, v0=v, lead_gap=setup.desired(v), lead_speed=v, cruise_fn=lambda t: 40., noise=seed)
+    r = sim.run(90.)
+    out[f"jerk_p95_{int(v)}"] = jerk_p95(r['cmd'], r['t'] > 30.)
+  return out
+
+
+def lead_brakes_hard(setup, simple, decel=2.5, v0=25.):
+  """(c) Lead braking -2.5 / -4 from a steady follow."""
+  sim = setup.sim(simple, v0=v0, lead_gap=setup.desired(v0), lead_speed=v0, cruise_fn=lambda t: 40.,
+                  lead_fn=lead_profile([(0., 0., True), (5., -decel, True), (5. + min(v0 / decel, 6.), 0., True)]))
+  r = sim.run(25.)
+  t = r['t']
+  return {"t_a<-0.3": first_after(t, r['a'] < -0.3, 5.), "min_gap": float(r['gap'][t > 5.].min()), "min_a": float(r['a'].min()),
+          "fcw_t": first_after(t, r['fcw'] > 0, 0.)}
+
+
+def lead_brakes_25(setup, simple):
+  return lead_brakes_hard(setup, simple, 2.5)
+
+
+def lead_brakes_4(setup, simple):
+  return lead_brakes_hard(setup, simple, 4.0)
+
+
+def toggle_flip(setup, simple, to=None):
+  """(g) Toggle flipped mid-follow while the lead accelerates: the largest upward step in the command, around the flip."""
+  v0, t_on, t_flip = 25., 5., 7.
+  sim = setup.sim(simple, v0=v0, lead_gap=setup.desired(v0), lead_speed=v0, cruise_fn=lambda t: 40.,
+                  lead_fn=lead_profile([(0., 0., True), (t_on, 1.0, True), (t_on + 5., 0., True)]))
+  boost = []
+  while sim.t < 14.:
+    boost.append(sim.planner.brisk_follow.boost)
+    if to is not None and abs(sim.t - t_flip) < 1e-6:
+      sim.values["RivianSimpleFollow"] = to  # the planner re-reads its params once a second
+    sim.step()
+  r = sim.arrays()
+  k = (r['t'] > t_flip - 1.) & (r['t'] < t_flip + 2.)
+  d = np.diff(r['cmd'])[k[1:]]
+  return {"max_up_step": float(d.max()), "max_down_step": float(d.min()), "boost_at_flip": float(boost[np.searchsorted(r['t'], t_flip)])}
+
+
+def toggle_flip_on(setup, simple):
+  return toggle_flip(setup, False, True)
+
+
+def toggle_flip_off(setup, simple):
+  return toggle_flip(setup, True, False)
+
+
+def toggle_noflip(setup, simple):
+  return toggle_flip(setup, simple, None)
+
+
 MANEUVERS = {"launch": launch, "launch_free": launch_free, "lead_accel": lead_accelerates, "lead_brake": lead_brakes, "stopped_lead": stopped_lead,
-             "cut_in": cut_in, "steady": steady, "lead_lost": lead_lost}
+             "cut_in": cut_in, "steady": steady, "lead_lost": lead_lost, "a_lead_accel_25": lead_accel_25, "b_steady_noisy": steady_noisy,
+             "c_brake_2.5": lead_brakes_25, "c_brake_4": lead_brakes_4, "g_noflip": toggle_noflip}
 
 
 if __name__ == "__main__":
   for setup in SETUPS:
-    for name, fn in MANEUVERS.items():
+    for name, fn in {**MANEUVERS, "g_flip_on": toggle_flip_on, "g_flip_off": toggle_flip_off}.items():
       for simple in (True, False):
         res = fn(setup, simple)
         print(f"{setup.name:6s} {name:13s} simple={'ON ' if simple else 'OFF'} " + " ".join(f"{k}={v:.2f}" for k, v in res.items()))
