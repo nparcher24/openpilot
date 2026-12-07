@@ -17,6 +17,7 @@ from openpilot.common.swaglog import cloudlog
 
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.selfdrive.controls.lib.model_long_authority import ModelLongAuthority, model_speed_at  # ndm
+from openpilot.sunnypilot.selfdrive.controls.lib.fcw_gate import planner_fcw_warranted, DirectFcw  # ndm
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -48,6 +49,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.mpc = LongitudinalMpc(dt=dt)
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
+    self.direct_fcw = DirectFcw()  # ndm
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.model_authority = ModelLongAuthority(dt)  # ndm
@@ -105,7 +107,11 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
 
     # TODO counter is only needed because radar is glitchy, remove once radar is gone
-    self.fcw = self.mpc.crash_cnt > 2 and not sm['carState'].standstill
+    # ndm: the MPC's crash count only sounds the alarm when braking cannot cover it (see fcw_gate)
+    leads_v3 = sm['modelV2'].leadsV3
+    model_lead_prob = leads_v3[0].prob if len(leads_v3) else 0.0
+    direct_fcw = self.direct_fcw.update(sm['radarState'], model_lead_prob, v_ego)  # ndm: a danger the car cannot brake out of
+    self.fcw = (self.mpc.crash_cnt > 2 and planner_fcw_warranted(sm['radarState'], v_ego) or direct_fcw) and not sm['carState'].standstill
     if self.fcw:
       cloudlog.info("FCW triggered")
 
